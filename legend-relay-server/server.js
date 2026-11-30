@@ -47,6 +47,8 @@ const without = (arr, k) => arr.filter((x) => x !== k);
 const disp = (k) => (users[k] ? users[k].name : k);
 const validAddress = (value) => {
   if (!ADDR_RE.test(value)) return false;
+  const host = value.slice(0, value.lastIndexOf(':')).replace(/^\\[|\\]$/g, '');
+  if (/^(?:\\d{1,3}\\.){3}\\d{1,3}$/.test(host) && host.split('.').some(part => Number(part) > 255)) return false;
   const port = value.match(/:(\d+)$/);
   return !port || (Number(port[1]) >= 1 && Number(port[1]) <= 65535);
 };
@@ -292,7 +294,7 @@ wss.on('connection', (ws) => {
       case 'friend_remove': { const t=target('name');if(!t)return;me.friends=without(me.friends,t);if(users[t])users[t].friends=without(users[t].friends,k);save();push(k);push(t);return; }
       case 'invite': {
         const t=target('to');if(!t)return;const address=String(p.address||'').trim();
-        if(!validAddress(address)||address.length>255)return send(ws,{type:'error',message:'Invalid e4mc address'});
+        if(!validAddress(address)||address.length>255)return send(ws,{type:'error',message:'Invalid world invite address'});
         if(!me.friends.includes(t))return send(ws,{type:'error',message:disp(t)+' is not your friend'});
         const tw=online.get(t);if(!tw)return send(ws,{type:'error',message:disp(t)+' is offline'});
         const id=crypto.randomUUID();invites.set(id,{from:k,to:t,at:Date.now()});send(tw,{type:'invite',id,from:me.name,address});return send(ws,{type:'invite_sent',to:disp(t),id});
