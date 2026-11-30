@@ -1,5 +1,8 @@
 package com.legendfps;
 
+import com.dosse.upnp.UPnP;
+import io.github.satxm.mcwifipnp.Config;
+import io.github.satxm.mcwifipnp.network.UPnPModule;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.ConnectScreen;
@@ -8,166 +11,209 @@ import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.network.chat.Component;
-import net.minecraft.network.chat.Style;
-import net.minecraft.network.chat.ClickEvent;
-import net.minecraft.world.level.GameType;
+import net.minecraft.util.HttpUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.net.ServerSocket;
-import java.util.Optional;
+import java.net.InetAddress;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
- * Hosting side of world invites. Publishes the integrated server (which triggers e4mc),
- * captures the real e4mc hostname that e4mc announces in chat, and sends it to friends.
- * e4mc exposes no public API, so the announcement message is the supported address source.
+ * LEGEND FPS world invites backed by LAN World Plug-n-Play's UPnP port mapping.
+ *
+ * This intentionally sends an invite only after the router confirms that the
+ * Minecraft TCP port is mapped and an external address is available. A public
+ * IP by itself is not treated as proof that the host is reachable.
  */
 public final class WorldInviteService {
     private static final Logger LOGGER = LoggerFactory.getLogger("LEGEND FPS");
-    private static final Pattern E4MC_HOST = Pattern.compile(
-            "(?i)\\b([a-z0-9-]+(?:\\.[a-z0-9-]+)*\\.e4mc\\.link(?::\\d{1,5})?)\\b");
-    private static final long WAIT_LIMIT_MS = 30_000;
+    private static final long MAPPING_WAIT_LIMIT_MS = 45_000L;
 
     private static volatile String publicAddress = "";
     private static volatile String status = "";
     private static final Set<String> QUEUED = ConcurrentHashMap.newKeySet();
-    private static volatile long waitingSince;
+    private static volatile long mappingStarted;
+    private static volatile boolean mappingPending;
 
     private WorldInviteService() {}
 
-    public static boolean e4mcPresent() {
-        return FabricLoader.getInstance().isModLoaded("e4mc");
+    public static boolean lanWorldPlugNPlayPresent() {
+        return FabricLoader.getInstance().isModLoaded("mcwifipnp");
     }
 
-    /** Host pressed "Invite to World" for this friend. Never opens the Open-to-LAN screen. */
+    /** Called when the host invites a friend from an open singleplayer world. */
     public static void inviteFriend(String friend) {
         Minecraft mc = Minecraft.getInstance();
         IntegratedServer server = mc.getSingleplayerServer();
-        if (server == null || mc.player == null) { status = "Open your singleplayer world first"; return; }
-        if (!e4mcPresent()) { status = "e4mc is not loaded - cannot create a public address"; return; }
-        if (!SocialService.isConnected()) { status = "Not connected to the relay"; return; }
-        if (!SocialService.isFriend(friend)) { status = friend + " is not your friend yet"; return; }
 
-        if (!server.isPublished()) {
-            if (!publish(mc, server)) return;
+        if (server == null || mc.player == null) {
+            status = "Open your singleplayer world first";
+            return;
         }
-        if (!publicAddress.isBlank()) {
+        if (!lanWorldPlugNPlayPresent()) {
+            status = "LAN World Plug-n-Play is not loaded";
+            return;
+        }
+        if (!SocialService.isConnected()) {
+            status = "Not connected to the relay";
+            return;
+        }
+        if (!SocialService.isFriend(friend)) {
+            status = friend + " is not your friend yet";
+            return;
+        }
+
+        if (!publicAddress.isBlank() && server.isPublished() && isPortMapped(server)) {
             SocialService.sendInvite(friend, publicAddress);
             status = SocialService.status();
-        } else {
-            QUEUED.add(friend);
-            waitingSince = System.currentTimeMillis();
-            status = "Waiting for the e4mc address…";
+            return;
         }
+
+        QUEUED.add(friend);
+        if (!mappingPending) {
+            if (!publishAndRequestPortMapping(server)) {
+                QUEUED.clear();
+                return;
+            }
+        }
+        status = "Opening LAN and waiting for router port mapping…";
     }
 
-    private static boolean publish(Minecraft mc, IntegratedServer server) {
+    /**
+     * Uses the same public configuration and UPnP module as LAN World Plug-n-Play.
+     * No guessed address is sent if the router cannot create the mapping.
+     */
+    private static boolean publishAndRequestPortMapping(IntegratedServer server) {
         try {
-            int port;
-            try (ServerSocket probe = new ServerSocket(0)) { port = probe.getLocalPort(); }
-            GameType mode = server.getDefaultGameType();
-            boolean ok = server.publishServer(mode, false, port);
-            if (!ok) status = "Minecraft could not open the world to other players";
-            return ok;
-        } catch (Exception e) {
-            status = "Could not open the world: " + e.getClass().getSimpleName();
-            LOGGER.error("Could not publish the singleplayer world for e4mc", e);
+            Config cfg = Config.read(server);
+
+            if (server.isPublished()) {
+                cfg.readFromRunningServer(server);
+            } else {
+                if (cfg.usingDefaults || !HttpUtil.isPortAvailable(cfg.port)) {
+                    cfg.port = HttpUtil.getAvailablePort();
+                }
+                if (cfg.usingDefaults) {
+                    cfg.allowHostCommands = server.getWorldData().isAllowCommands();
+                }
+
+                boolean published = server.publishServer(cfg.gameType, cfg.allowHostCommands, cfg.port);
+                if (!published) {
+                    status = "Minecraft could not open this world to LAN";
+                    return false;
+                }
+            }
+
+            cfg.applyTo(server);
+            cfg.save(server);
+
+            if (!cfg.useUPnP) {
+                status = "UPnP is disabled in LAN World Plug-n-Play settings";
+                return false;
+            }
+
+            if (!UPnPModule.has(server)) {
+                UPnPModule.startIfEnabled(server, cfg);
+            }
+
+            mappingStarted = System.currentTimeMillis();
+            mappingPending = true;
+            tryResolveMappedAddress(server);
+            return true;
+        } catch (Throwable error) {
+            mappingPending = false;
+            status = "Could not start LAN sharing: " + error.getClass().getSimpleName();
+            LOGGER.error("Could not start LAN World Plug-n-Play hosting", error);
             return false;
         }
     }
 
-    /** Fabric GAME message hook: looks for the hostname e4mc prints when the domain is assigned. */
-    public static void observeGameMessage(Component message) {
-        if (message == null) return;
-        String found = null;
-        Matcher m = E4MC_HOST.matcher(message.getString());
-        if (m.find()) found = m.group(1);
-        if (found == null) {
-            // e4mc "hide domain in chat" mode: the real domain is in the click-to-copy event.
-            final String[] box = {null};
-            message.visit((style, text) -> {
-                ClickEvent ce = style.getClickEvent();
-                if (ce instanceof ClickEvent.CopyToClipboard copy) {
-                    Matcher c = E4MC_HOST.matcher(copy.value());
-                    if (c.find()) box[0] = c.group(1);
-                }
-                return Optional.empty();
-            }, Style.EMPTY);
-            found = box[0];
+    private static boolean isPortMapped(IntegratedServer server) {
+        try {
+            return UPnPModule.has(server) && UPnP.isMappedTCP(server.getPort());
+        } catch (Throwable error) {
+            LOGGER.warn("Could not verify the UPnP port mapping", error);
+            return false;
         }
-        if (found != null) onAddress(found);
+    }
+
+    private static void tryResolveMappedAddress(IntegratedServer server) {
+        if (!server.isPublished() || !isPortMapped(server)) return;
+
+        try {
+            String externalIp = UPnP.getExternalIP();
+            if (externalIp == null || externalIp.isBlank()) return;
+
+            InetAddress parsed = InetAddress.getByName(externalIp);
+            if (parsed.isAnyLocalAddress() || parsed.isLoopbackAddress()
+                    || parsed.isLinkLocalAddress() || parsed.isSiteLocalAddress()
+                    || isCarrierGradeNat(externalIp)) {
+                status = "Router returned a non-public address; no invite was sent";
+                return;
+            }
+
+            String host = externalIp.contains(":") ? "[" + externalIp + "]" : externalIp;
+            onAddress(host + ":" + server.getPort());
+        } catch (Exception error) {
+            LOGGER.warn("Could not resolve the external UPnP address", error);
+        }
+    }
+
+    private static boolean isCarrierGradeNat(String ip) {
+        String[] parts = ip.split("\\.");
+        if (parts.length != 4) return false;
+        try {
+            int first = Integer.parseInt(parts[0]);
+            int second = Integer.parseInt(parts[1]);
+            return first == 100 && second >= 64 && second <= 127;
+        } catch (NumberFormatException ignored) {
+            return false;
+        }
     }
 
     private static void onAddress(String address) {
         publicAddress = address;
-        LOGGER.info("Captured e4mc public address for world invite");
+        mappingPending = false;
+        LOGGER.info("LAN World Plug-n-Play mapped the world port; sending queued invites");
         for (String friend : QUEUED) {
             SocialService.sendInvite(friend, address);
         }
-        if (!QUEUED.isEmpty()) status = "Invite sent";
+        if (!QUEUED.isEmpty()) status = "World invite sent";
         QUEUED.clear();
     }
 
-    /**
-     * Read e4mc's own session state when its address does not arrive.
-     * Reflection is intentionally diagnostic-only; no e4mc internals are modified.
-     */
-    private static String e4mcSessionDiagnostics() {
-        try {
-            Class<?> e4mc = Class.forName("link.e4mc.E4mcClient");
-            Object session = e4mc.getField("session").get(null);
-            if (session == null) return "e4mc session was not created";
-
-            Object state = session.getClass().getField("state").get(session);
-            Object failure = session.getClass().getField("failureCause").get(session);
-            if (failure instanceof Throwable cause) {
-                LOGGER.error("e4mc tunnel entered a failed state", cause);
-                return "e4mc " + state + " (" + cause.getClass().getSimpleName() + ": " + describeFailure(cause) + ")";
-            }
-            return "e4mc state: " + state;
-        } catch (ClassNotFoundException e) {
-            return "e4mc diagnostic class unavailable";
-        } catch (ReflectiveOperationException | LinkageError e) {
-            LOGGER.warn("Could not read e4mc session diagnostics", e);
-            return "e4mc diagnostics unavailable";
-        }
-    }
-
-    /** Keeps the actionable native-loader cause visible in the in-game status and latest.log. */
-    private static String describeFailure(Throwable failure) {
-        Throwable root = failure;
-        for (int i = 0; i < 5 && root.getCause() != null && root.getCause() != root; i++) {
-            root = root.getCause();
-        }
-        String message = root.getMessage();
-        if (message == null || message.isBlank()) message = failure.getMessage();
-        if (message == null || message.isBlank()) return "no native-loader detail; inspect latest.log";
-        message = message.replaceAll("[\\r\\n\\t]+", " ").trim();
-        return message.length() > 180 ? message.substring(0, 177) + "..." : message;
-    }
-
-    /** Client tick: reports when e4mc never produced an address. */
+    /** Polls the UPnP mapping without blocking the client thread. */
     public static void tick(Minecraft mc) {
-        if (!QUEUED.isEmpty() && System.currentTimeMillis() - waitingSince > WAIT_LIMIT_MS) {
-            String diagnostics = e4mcSessionDiagnostics();
-            LOGGER.warn("No e4mc public address received within 30 seconds: {}", diagnostics);
+        if (!mappingPending) return;
+
+        IntegratedServer server = mc.getSingleplayerServer();
+        if (server == null) {
+            mappingPending = false;
             QUEUED.clear();
-            status = "e4mc timeout: " + diagnostics + " - automatic diagnostics saved to latest.log";
+            status = "World closed before the router mapping completed";
+            return;
+        }
+
+        tryResolveMappedAddress(server);
+        if (mappingPending && System.currentTimeMillis() - mappingStarted > MAPPING_WAIT_LIMIT_MS) {
+            mappingPending = false;
+            QUEUED.clear();
+            status = "UPnP port mapping failed or timed out; check router UPnP and ISP NAT support";
+            LOGGER.warn("LAN World Plug-n-Play did not map TCP port {} within {} ms",
+                    server.getPort(), MAPPING_WAIT_LIMIT_MS);
         }
     }
 
-    /** World closed: the old e4mc address is no longer valid. */
+    /** The old address is invalid once the integrated world closes. */
     public static void reset() {
         publicAddress = "";
+        mappingPending = false;
+        mappingStarted = 0L;
         QUEUED.clear();
-        waitingSince = 0L;
     }
 
-    /** Guest accepted an invite: leave any current world, then connect to the host's e4mc address. */
+    /** Guest accepted an invite: leave any current world, then connect to the host address. */
     public static void join(String address) {
         Minecraft mc = Minecraft.getInstance();
         mc.execute(() -> {
@@ -177,8 +223,9 @@ public final class WorldInviteService {
                 ServerData data = new ServerData("LEGEND FPS Invite", address, ServerData.Type.OTHER);
                 ConnectScreen.startConnecting(new TitleScreen(), mc, target, data, false, null);
                 status = "Joining " + address + "…";
-            } catch (Exception e) {
-                status = "Auto-join failed for " + address + " (" + e.getClass().getSimpleName() + ")";
+            } catch (Exception error) {
+                status = "Auto-join failed (" + error.getClass().getSimpleName() + ")";
+                LOGGER.error("Could not join world invite", error);
             }
         });
     }
