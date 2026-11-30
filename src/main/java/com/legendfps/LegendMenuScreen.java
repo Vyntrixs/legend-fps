@@ -14,7 +14,7 @@ public class LegendMenuScreen extends RedScreen {
     private static final int RED = 0xFFE13A48;
     private static final int MUTED = 0xFF9696A4;
     private static final int WHITE = 0xFFF5F5F8;
-    private static final String[] NAV = {"Home", "Friends", "World Invites", "Cosmetics", "Performance", "Account", "Redeem Code"};
+    private static final String[] NAV = {"Home", "Social", "Invite Friend", "Wardrobe", "Performance", "Account", "Redeem Code"};
 
     public LegendMenuScreen(Screen parent) {
         super("LEGEND FPS", parent);
