@@ -105,6 +105,25 @@ async function initDatabase() {
       outgoing JSONB NOT NULL DEFAULT '[]'::jsonb
     );
   `);
+  await pool.query(`
+    ALTER TABLE legend_accounts ADD COLUMN IF NOT EXISTS is_banned BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE legend_accounts ADD COLUMN IF NOT EXISTS banned_at TIMESTAMPTZ;
+    ALTER TABLE legend_accounts ADD COLUMN IF NOT EXISTS ban_reason TEXT;
+    CREATE TABLE IF NOT EXISTS legend_admin_audit (
+      id BIGSERIAL PRIMARY KEY,
+      action TEXT NOT NULL,
+      target_username TEXT,
+      detail TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS legend_account_activity (
+      id BIGSERIAL PRIMARY KEY,
+      username_key TEXT NOT NULL REFERENCES legend_accounts(username_key) ON DELETE CASCADE,
+      event TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS legend_account_activity_created_idx ON legend_account_activity(created_at DESC);
+  `);
   const rows = await pool.query('SELECT a.username_key, a.username, s.friends, s.incoming, s.outgoing FROM legend_accounts a LEFT JOIN legend_social_users s USING(username_key)');
   for (const row of rows.rows) users[row.username_key] = {
     name: row.username,
@@ -181,6 +200,7 @@ async function registerAccount(body) {
   } finally {
     client.release();
   }
+  await recordAccountActivity(key, 'register');
   users[key] = { name: username, friends: [], incoming: [], outgoing: [] };
   sessions.set(tokenHash, { key, expires: expires.getTime() });
   return { username, token, expiresAt: expires.toISOString() };
@@ -190,14 +210,142 @@ async function loginAccount(body) {
   const username = String(body.username || '').trim();
   const password = String(body.password || '');
   if (!USER_RE.test(username) || password.length < 1 || password.length > 128) throw Object.assign(new Error('Invalid username or password'), { status: 401 });
-  const result = await pool.query('SELECT username_key,username,password_salt,password_hash FROM legend_accounts WHERE username_key=$1', [username.toLowerCase()]);
+  const result = await pool.query('SELECT username_key,username,password_salt,password_hash,is_banned FROM legend_accounts WHERE username_key=$1', [username.toLowerCase()]);
   if (!result.rowCount) throw Object.assign(new Error('Invalid username or password'), { status: 401 });
   const account = result.rows[0];
+  if (account.is_banned) throw Object.assign(new Error('This LEGEND FPS account is suspended'), { status: 403 });
   const derived = await scrypt(password, account.password_salt, 64);
   if (!safeEqual(derived.toString('hex'), account.password_hash)) throw Object.assign(new Error('Invalid username or password'), { status: 401 });
+  await recordAccountActivity(account.username_key, 'login');
   return { username: account.username, ...(await createSession(account.username_key)) };
 }
+
+const ADMIN_SESSION_MS = 8 * 60 * 60 * 1000;
+const adminSessions = new Map();
+const adminAttempts = new Map();
+function adminRateAllowed(req) {
+  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown').split(',')[0].trim();
+  const now = Date.now();
+  const entry = adminAttempts.get(ip) || { count: 0, reset: now + 15 * 60 * 1000 };
+  if (entry.reset <= now) { entry.count = 0; entry.reset = now + 15 * 60 * 1000; }
+  entry.count++;
+  adminAttempts.set(ip, entry);
+  return entry.count <= 8;
+}
+function adminJson(res, status, data) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' });
+  res.end(JSON.stringify(data));
+}
+function adminCookie(req) {
+  const raw = String(req.headers.cookie || '');
+  const match = raw.match(/(?:^|;\\s*)lfps_admin=([A-Za-z0-9_-]{30,200})(?:;|$)/);
+  return match ? match[1] : '';
+}
+function adminAuthorized(req) {
+  const token = adminCookie(req);
+  if (!token) return false;
+  const key = hash(token);
+  const entry = adminSessions.get(key);
+  if (!entry || entry.expires <= Date.now()) { adminSessions.delete(key); return false; }
+  return true;
+}
+function adminSameOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return false;
+  try { return new URL(origin).host === String(req.headers.host || '') && new URL(origin).protocol === 'https:'; }
+  catch { return false; }
+}
+async function writeAdminAudit(action, target, detail = '') {
+  if (!dbReady) return;
+  await pool.query('INSERT INTO legend_admin_audit(action,target_username,detail) VALUES($1,$2,$3)', [action, target || null, String(detail).slice(0,240)]);
+}
+async function recordAccountActivity(usernameKey, event) {
+  if (!dbReady) return;
+  await pool.query('INSERT INTO legend_account_activity(username_key,event) VALUES($1,$2)', [usernameKey, event]);
+}
+
 const server = http.createServer(async (req, res) => {
+  const requestUrl = new URL(req.url, 'http://' + (req.headers.host || 'localhost'));
+  if (requestUrl.pathname === '/admin' || requestUrl.pathname === '/admin/') {
+    if (req.method !== 'GET') return res.writeHead(405, { allow: 'GET' }).end();
+    try {
+      const html = fs.readFileSync(path.join(__dirname, 'admin.html'));
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'content-security-policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" });
+      return res.end(html);
+    } catch (e) { return res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' }).end('Admin dashboard files are not installed.'); }
+  }
+  if (requestUrl.pathname.startsWith('/admin/api/')) {
+    if (req.method === 'OPTIONS') return adminJson(res, 403, { error: 'Cross-origin requests are not allowed' });
+    if (req.method === 'POST' && !adminSameOrigin(req)) return adminJson(res, 403, { error: 'Same-origin request required' });
+    if (requestUrl.pathname === '/admin/api/login' && req.method === 'POST') {
+      if (!adminRateAllowed(req)) return adminJson(res, 429, { error: 'Too many login attempts. Try again later.' });
+      if (!process.env.LEGEND_ADMIN_PASSWORD || process.env.LEGEND_ADMIN_PASSWORD.length < 16) return adminJson(res, 503, { error: 'Admin login is not configured. Set a strong LEGEND_ADMIN_PASSWORD in Render.' });
+      try {
+        const body = await readBody(req);
+        if (!safeEqual(String(body.password || ''), process.env.LEGEND_ADMIN_PASSWORD)) return adminJson(res, 401, { error: 'Incorrect admin password' });
+        const token = crypto.randomBytes(36).toString('base64url');
+        adminSessions.set(hash(token), { expires: Date.now() + ADMIN_SESSION_MS });
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'set-cookie': 'lfps_admin=' + token + '; HttpOnly; Secure; SameSite=Strict; Path=/admin; Max-Age=28800' });
+        return res.end(JSON.stringify({ ok: true }));
+      } catch (e) { return adminJson(res, 400, { error: e.message || 'Invalid request' }); }
+    }
+    if (requestUrl.pathname === '/admin/api/session' && req.method === 'GET') return adminJson(res, 200, { authenticated: adminAuthorized(req) });
+    if (requestUrl.pathname === '/admin/api/logout' && req.method === 'POST') {
+      const token = adminCookie(req);
+      if (token) adminSessions.delete(hash(token));
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'set-cookie': 'lfps_admin=; HttpOnly; Secure; SameSite=Strict; Path=/admin; Max-Age=0' });
+      return res.end(JSON.stringify({ ok: true }));
+    }
+    if (!adminAuthorized(req)) return adminJson(res, 401, { error: 'Admin authentication required' });
+    if (!dbReady) return adminJson(res, 503, { error: 'PostgreSQL is not ready' });
+    if (requestUrl.pathname === '/admin/api/overview' && req.method === 'GET') {
+      const r = await pool.query(`SELECT COUNT(*)::int AS total,
+        COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '7 days')::int AS new_week,
+        COUNT(*) FILTER (WHERE is_banned)::int AS banned
+        FROM legend_accounts`);
+      return adminJson(res, 200, { ...r.rows[0], online: online.size, database: 'online', relay: 'online' });
+    }
+    if (requestUrl.pathname === '/admin/api/accounts' && req.method === 'GET') {
+      const search = String(requestUrl.searchParams.get('search') || '').trim().slice(0, 40);
+      const limit = Math.min(100, Math.max(1, Number(requestUrl.searchParams.get('limit') || 50)));
+      const offset = Math.max(0, Number(requestUrl.searchParams.get('offset') || 0));
+      const values = [];
+      let where = '';
+      if (search) { values.push('%' + search.replace(/[\\%_]/g, '\\const server = http.createServer(async (req, res) => {
+') + '%'); where = 'WHERE username ILIKE $1 ESCAPE \\\\'\\\\'; }
+      const q = `SELECT username_key,username,created_at,is_banned,banned_at,ban_reason FROM legend_accounts ${where} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`;
+      const result = await pool.query(q, values);
+      const total = await pool.query('SELECT COUNT(*)::int AS count FROM legend_accounts ' + where, values);
+      return adminJson(res, 200, { accounts: result.rows.map(a => ({ username: a.username, createdAt: a.created_at, banned: a.is_banned, bannedAt: a.banned_at, banReason: a.ban_reason, online: online.has(a.username_key) })), total: total.rows[0].count });
+    }
+    if (requestUrl.pathname === '/admin/api/activity' && req.method === 'GET') {
+      const result = await pool.query(`SELECT a.username, x.event, x.created_at
+        FROM legend_account_activity x JOIN legend_accounts a USING(username_key)
+        ORDER BY x.created_at DESC LIMIT 40`);
+      const adminLog = await pool.query('SELECT action,target_username,detail,created_at FROM legend_admin_audit ORDER BY created_at DESC LIMIT 20');
+      return adminJson(res, 200, { activity: result.rows, admin: adminLog.rows });
+    }
+    const actionMatch = requestUrl.pathname.match(/^\\/admin\\/api\\/accounts\\/([A-Za-z0-9_]{3,16})\\/(ban|unban)$/);
+    if (actionMatch && req.method === 'POST') {
+      const username = actionMatch[1], key = username.toLowerCase(), action = actionMatch[2];
+      let reason = '';
+      if (action === 'ban') {
+        const body = await readBody(req);
+        reason = String(body.reason || 'No reason provided').trim().slice(0, 240);
+        const result = await pool.query('UPDATE legend_accounts SET is_banned=TRUE,banned_at=NOW(),ban_reason=$2 WHERE username_key=$1 RETURNING username', [key, reason]);
+        if (!result.rowCount) return adminJson(res, 404, { error: 'Account not found' });
+        const ws = online.get(key);
+        if (ws) { ws.key = ''; ws.close(1008, 'account suspended'); online.delete(key); pushPublicPlayers(); }
+        await writeAdminAudit('ban', result.rows[0].username, reason);
+      } else {
+        const result = await pool.query('UPDATE legend_accounts SET is_banned=FALSE,banned_at=NULL,ban_reason=NULL WHERE username_key=$1 RETURNING username', [key]);
+        if (!result.rowCount) return adminJson(res, 404, { error: 'Account not found' });
+        await writeAdminAudit('unban', result.rows[0].username);
+      }
+      return adminJson(res, 200, { ok: true });
+    }
+    return adminJson(res, 404, { error: 'Admin API route not found' });
+  }
   if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-allow-headers': 'content-type,authorization' }); return res.end(); }
   if (req.url === '/health' || req.url === '/') return json(res, dbReady ? 200 : 503, { service: 'LEGEND FPS relay', status: dbReady ? 'online' : 'database-not-ready', accounts: dbReady ? 'ready' : 'database-not-configured' });
   try {
@@ -249,6 +397,8 @@ wss.on('connection', (ws) => {
       try {
         const key = await resolveSession(String(p.sessionToken || ''));
         if (!key || !users[key]) { send(ws, { type: 'error', message: 'Please sign in to LEGEND FPS' }); return ws.close(1008, 'authentication required'); }
+        const accountStatus = await pool.query('SELECT is_banned FROM legend_accounts WHERE username_key=$1', [key]);
+        if (!accountStatus.rowCount || accountStatus.rows[0].is_banned) { send(ws, { type: 'error', message: 'This LEGEND FPS account is suspended' }); return ws.close(1008, 'account suspended'); }
         const old = online.get(key);
         if (old && old !== ws) { old.key = ''; old.close(1000, 'signed in elsewhere'); }
         ws.key = key; online.set(key, ws);
@@ -313,7 +463,7 @@ wss.on('connection', (ws) => {
   ws.on('close', () => { clearInterval(rate); if(ws.key&&online.get(ws.key)===ws){const k=ws.key;online.delete(k);pushWithFriends(k);pushPublicPlayers();} });
   ws.on('error', () => {});
 });
-setInterval(() => { const cut=Date.now()-10*60*1000;for(const[id,v]of invites)if(v.at<cut)invites.delete(id); for(const[ip,v]of authAttempts)if(v.reset<Date.now())authAttempts.delete(ip); },60000);
+setInterval(() => { const cut=Date.now()-10*60*1000;for(const[id,v]of invites)if(v.at<cut)invites.delete(id); for(const[ip,v]of authAttempts)if(v.reset<Date.now())authAttempts.delete(ip); for(const[ip,v]of adminAttempts)if(v.reset<Date.now())adminAttempts.delete(ip); for(const[k,v]of adminSessions)if(v.expires<Date.now())adminSessions.delete(k); },60000);
 if (pool) initDatabase().catch(e => { console.error('PostgreSQL initialization failed:', e.message); process.exitCode = 1; });
 else { try { users = JSON.parse(fs.readFileSync(DATA_FILE,'utf8')); } catch { users = {}; } }
 server.listen(PORT,'0.0.0.0',()=>console.log('LEGEND FPS relay listening on '+PORT));
