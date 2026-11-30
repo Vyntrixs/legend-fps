@@ -2,6 +2,7 @@ package com.legendfps;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
@@ -92,8 +93,10 @@ public class LegendMenuScreen extends RedScreen {
     }
 
     @Override
-    public boolean mouseClicked(double mouseX, double mouseY, int button) {
-        if (button != 0) return super.mouseClicked(mouseX, mouseY, button);
+    public boolean mouseClicked(MouseButtonEvent event, boolean doubleClick) {
+        double mouseX = event.x();
+        double mouseY = event.y();
+        if (event.button() != 0) return super.mouseClicked(event, doubleClick);
         for (int i = 0; i < NAV.length; i++) {
             int x = shellX() + 9;
             int y = navY(i);
@@ -111,7 +114,7 @@ public class LegendMenuScreen extends RedScreen {
         if (inside(mouseX, mouseY, cx + col + gap, y, col, 72)) { openSection(2); return true; }
         if (inside(mouseX, mouseY, cx, y + 84, col, 72)) { openSection(3); return true; }
         if (inside(mouseX, mouseY, cx + col + gap, y + 84, col, 72)) { openSection(4); return true; }
-        return super.mouseClicked(mouseX, mouseY, button);
+        return super.mouseClicked(event, doubleClick);
     }
 
     private static boolean inside(double mx, double my, int x, int y, int w, int h) {
