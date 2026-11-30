@@ -31,7 +31,7 @@ public final class SocialService {
     public record Invite(String id, String from, String address) {}
 
     private static final Pattern NAME = Pattern.compile("[A-Za-z0-9_]{1,16}");
-    private static final Pattern E4MC_ADDR = Pattern.compile("[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.e4mc\\.link(?::[0-9]{1,5})?");
+    private static final Pattern INVITE_HOST = Pattern.compile("(?i)(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?|\\[[0-9a-f:]+\\]|(?:[0-9]{1,3}\\.){3}[0-9]{1,3}):[0-9]{1,5}");
     private static final HttpClient HTTP = HttpClient.newHttpClient();
     private static final ScheduledExecutorService TIMER = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "legendfps-relay");
@@ -206,13 +206,29 @@ public final class SocialService {
                     String address = p.get("address").getAsString().trim();
                     String from = p.get("from").getAsString();
                     String id = p.get("id").getAsString();
-                    if (NAME.matcher(from).matches() && E4MC_ADDR.matcher(address).matches() && address.length() <= 255) {
+                    if (NAME.matcher(from).matches() && isValidInviteAddress(address) && address.length() <= 255) {
                         NotificationHud.worldInvite(new Invite(id, from, address));
                     }
                 }
                 default -> { }
             }
         } catch (Exception ignored) { }
+    }
+
+
+    private static boolean isValidInviteAddress(String address) {
+        if (address == null || address.length() > 255 || !INVITE_HOST.matcher(address).matches()) return false;
+        int colon = address.lastIndexOf(':');
+        if (colon < 1 || colon == address.length() - 1) return false;
+        try {
+            int port = Integer.parseInt(address.substring(colon + 1));
+            if (port < 1 || port > 65535) return false;
+            String host = address.substring(0, colon);
+            if (host.matches("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}")) {
+                for (String part : host.split("\\.")) if (Integer.parseInt(part) > 255) return false;
+            }
+            return true;
+        } catch (NumberFormatException ex) { return false; }
     }
 
     private static List<String> names(JsonArray arr) {
