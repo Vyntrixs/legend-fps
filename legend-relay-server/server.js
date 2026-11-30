@@ -201,6 +201,13 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-allow-headers': 'content-type,authorization' }); return res.end(); }
   if (req.url === '/health' || req.url === '/') return json(res, dbReady ? 200 : 503, { service: 'LEGEND FPS relay', status: dbReady ? 'online' : 'database-not-ready', accounts: dbReady ? 'ready' : 'database-not-configured' });
   try {
+    if (req.method === 'GET' && req.url.startsWith('/api/account-status?')) {
+      const params = new URL(req.url, 'http://localhost').searchParams;
+      const username = String(params.get('username') || '').trim();
+      if (!USER_RE.test(username)) return json(res, 400, { error: 'Invalid launcher profile name' });
+      const found = await pool.query('SELECT 1 FROM legend_accounts WHERE username_key=$1', [username.toLowerCase()]);
+      return json(res, 200, { exists: found.rowCount > 0 });
+    }
     if (req.method === 'POST' && (req.url === '/api/register' || req.url === '/api/login')) {
       if (!authRateAllowed(req)) return json(res, 429, { error: 'Too many attempts. Try again later.' });
       const body = await readBody(req);
