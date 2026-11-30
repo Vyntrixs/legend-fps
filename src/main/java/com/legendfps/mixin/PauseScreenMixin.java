@@ -2,8 +2,6 @@ package com.legendfps.mixin;
 
 import com.legendfps.CosmeticsScreen;
 import com.legendfps.FriendsScreen;
-import com.legendfps.InviteDialogScreen;
-import com.legendfps.InviteDialogScreen;
 import com.legendfps.LegendMenuScreen;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.PauseScreen;
