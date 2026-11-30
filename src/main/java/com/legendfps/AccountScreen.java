@@ -1,5 +1,6 @@
 package com.legendfps;
 
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
@@ -17,15 +18,17 @@ public final class AccountScreen extends RedScreen {
         int panel = Math.min(280, this.width - 24);
         int x = (this.width - panel) / 2;
         int y = Math.max(58, this.height / 2 - 72);
-        username = new EditBox(font, x, y, panel, 20, Component.literal("Username"));
+        username = new EditBox(font, x, y, panel, 20, Component.literal("Minecraft username"));
         username.setMaxLength(16);
-        username.setHint(Component.literal("Username (3-16 characters)"));
+        String launcherName = Minecraft.getInstance().getUser().getName();
+        username.setValue(launcherName == null ? "" : launcherName);
+        username.setEditable(false);
+        username.setHint(Component.literal("Taken from your current Minecraft launcher profile"));
         addRenderableWidget(username);
         y += 27;
         password = new EditBox(font, x, y, panel, 20, Component.literal("Password"));
         password.setMaxLength(128);
         password.setHint(Component.literal("Password (minimum 6 characters)"));
-        password.setMaxLength(128);
         addRenderableWidget(password);
         y += 30;
         add(registerMode ? "Create account" : "Login", x, y, panel, b -> submit());
@@ -58,6 +61,7 @@ public final class AccountScreen extends RedScreen {
     @Override
     public void render(GuiGraphics g, int mouseX, int mouseY, float delta) {
         super.render(g, mouseX, mouseY, delta);
+        g.drawCenteredString(font, "Username is read from your active Minecraft launcher profile", width / 2, height - 28, GRAY);
         g.drawCenteredString(font, "Up to 3 saved accounts on this device", width / 2, height - 16, GRAY);
     }
 }
