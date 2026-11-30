@@ -312,7 +312,6 @@ const server = http.createServer(async (req, res) => {
       const values = [];
       let where = '';
       if (search) { values.push('%' + search + '%'); where = 'WHERE username ILIKE $1'; }
-') + '%'); where = 'WHERE username ILIKE $1 ESCAPE \\\\'\\\\'; }
       const q = `SELECT username_key,username,created_at,is_banned,banned_at,ban_reason FROM legend_accounts ${where} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`;
       const result = await pool.query(q, values);
       const total = await pool.query('SELECT COUNT(*)::int AS count FROM legend_accounts ' + where, values);
