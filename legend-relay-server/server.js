@@ -311,7 +311,7 @@ const server = http.createServer(async (req, res) => {
       const offset = Math.max(0, Number(requestUrl.searchParams.get('offset') || 0));
       const values = [];
       let where = '';
-      if (search) { values.push('%' + search.replace(/[\\%_]/g, '\\const server = http.createServer(async (req, res) => {
+      if (search) { values.push('%' + search + '%'); where = 'WHERE username ILIKE $1'; }
 ') + '%'); where = 'WHERE username ILIKE $1 ESCAPE \\\\'\\\\'; }
       const q = `SELECT username_key,username,created_at,is_banned,banned_at,ban_reason FROM legend_accounts ${where} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`;
       const result = await pool.query(q, values);
