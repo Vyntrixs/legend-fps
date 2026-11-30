@@ -10,6 +10,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.net.URLEncoder;
 import java.time.Duration;
 import java.util.function.Consumer;
 
@@ -31,6 +32,15 @@ public final class AccountService {
     public static void tick(Minecraft mc) {
         if (!startupChecked) {
             startupChecked = true;
+            String launcherName = Minecraft.getInstance().getUser().getName();
+            if (Config.data.sessionToken != null && !Config.data.sessionToken.isBlank()
+                    && !Config.data.accountUsername.equalsIgnoreCase(launcherName)) {
+                Config.data.sessionToken = "";
+                Config.data.accountUsername = "";
+                Config.save();
+                authenticated = false;
+                SocialService.disconnect();
+            }
             if (Config.data.sessionToken == null || Config.data.sessionToken.isBlank()) {
                 needsLogin = true;
                 status = "Sign in to use LEGEND FPS social features";
@@ -119,6 +129,32 @@ public final class AccountService {
     public static boolean canAdd(String username) {
         return Config.data.savedAccounts.stream().anyMatch(a -> a.username.equalsIgnoreCase(username))
                 || Config.data.savedAccounts.size() < 3;
+    }
+
+    /** Checks whether the current launcher's profile name already owns a LEGEND FPS account. */
+    public static void checkAccount(String launcherName, Consumer<Result> done) {
+        try {
+            String encoded = URLEncoder.encode(launcherName, StandardCharsets.UTF_8);
+            HttpRequest request = HttpRequest.newBuilder(URI.create(apiBase() + "/api/account-status?username=" + encoded))
+                    .timeout(Duration.ofSeconds(12)).GET().build();
+            HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                    .whenComplete((response, error) -> {
+                        Result result;
+                        if (error != null) result = new Result(false, "Cannot reach account service");
+                        else {
+                            try {
+                                JsonObject json = JsonParser.parseString(response.body()).getAsJsonObject();
+                                result = response.statusCode() == 200
+                                        ? new Result(true, json.get("exists").getAsBoolean() ? "exists" : "available")
+                                        : new Result(false, json.has("error") ? json.get("error").getAsString() : "Account lookup failed");
+                            } catch (Exception e) { result = new Result(false, "Invalid account service response"); }
+                        }
+                        Result finalResult = result;
+                        Minecraft.getInstance().execute(() -> { if (done != null) done.accept(finalResult); });
+                    });
+        } catch (Exception e) {
+            Minecraft.getInstance().execute(() -> { if (done != null) done.accept(new Result(false, "Invalid account service URL")); });
+        }
     }
 
     public static void login(String username, String password, boolean register, Consumer<Result> done) {
