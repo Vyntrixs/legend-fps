@@ -335,7 +335,7 @@ const server = http.createServer(async (req, res) => {
         const result = await pool.query('UPDATE legend_accounts SET is_banned=TRUE,banned_at=NOW(),ban_reason=$2 WHERE username_key=$1 RETURNING username', [key, reason]);
         if (!result.rowCount) return adminJson(res, 404, { error: 'Account not found' });
         const ws = online.get(key);
-        if (ws) { ws.key = ''; ws.close(1008, 'account suspended'); online.delete(key); pushPublicPlayers(); }
+        if (ws) ws.close(1008, 'account suspended');
         await writeAdminAudit('ban', result.rows[0].username, reason);
       } else {
         const result = await pool.query('UPDATE legend_accounts SET is_banned=FALSE,banned_at=NULL,ban_reason=NULL WHERE username_key=$1 RETURNING username', [key]);
