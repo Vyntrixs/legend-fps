@@ -324,7 +324,8 @@ const server = http.createServer(async (req, res) => {
       const adminLog = await pool.query('SELECT action,target_username,detail,created_at FROM legend_admin_audit ORDER BY created_at DESC LIMIT 20');
       return adminJson(res, 200, { activity: result.rows, admin: adminLog.rows });
     }
-    const actionMatch = requestUrl.pathname.match(/^\\/admin\\/api\\/accounts\\/([A-Za-z0-9_]{3,16})\\/(ban|unban)$/);
+    const actionParts = requestUrl.pathname.split('/');
+    const actionMatch = actionParts.length === 6 && actionParts[1] === 'admin' && actionParts[2] === 'api' && actionParts[3] === 'accounts' && USER_RE.test(actionParts[4]) && (actionParts[5] === 'ban' || actionParts[5] === 'unban') ? [null, actionParts[4], actionParts[5]] : null;
     if (actionMatch && req.method === 'POST') {
       const username = actionMatch[1], key = username.toLowerCase(), action = actionMatch[2];
       let reason = '';
